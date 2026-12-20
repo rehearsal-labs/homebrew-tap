@@ -1,0 +1,66 @@
+name: Update Roomkey
+on:
+  workflow_dispatch:
+    inputs:
+      propose:
+        description: Open a draft pull request if the formula changed
+        type: boolean
+        default: false
+  schedule:
+    - cron: '27 8 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-roomkey
+
+jobs:
+  check:
+    if: github.repository == 'rehearsal-labs/homebrew-tap' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the latest stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source_repo=rehearsal-labs/roomkey
+          tag=$(gh api "repos/$source_repo/releases" --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // empty')
+          if [[ -z "$tag" ]]; then echo "No stable release yet."; exit 0; fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ -e Formula/roomkey.rb ]] && grep -Fxq "  version \"${tag#v}\"" Formula/roomkey.rb; then exit 0; fi
+          gh release download "$tag" -R "$source_repo" -D "$RUNNER_TEMP/assets" \
+            -p roomkey.rb -p SHA256SUMS -p 'roomkey-*.tar.gz'
+          bash scripts/check-roomkey.sh "$RUNNER_TEMP/assets" "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Propose a formula update for review
+        if: steps.release.outputs.tag != '' && (github.event_name == 'schedule' || inputs.propose)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          branch="roomkey-$TAG"
+          if [[ -n "$(gh pr list --head "$branch" --state all --json number --jq '.[0].number // empty')" ]]; then exit 0; fi
+          if [[ -z "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/heads/$branch" --jq '.[].ref')" ]]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$branch" -f sha="$GITHUB_SHA" --silent
+          fi
+          file=Formula/roomkey.rb
+          api="repos/$GITHUB_REPOSITORY/contents/$file"
+          branch_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/$branch" --jq .commit.sha)
+          if [[ "$branch_sha" == "$GITHUB_SHA" ]]; then
+            args=()
+            if [[ -e "$file" ]]; then args+=(-f "sha=$(git hash-object "$file")"); fi
+            gh api -X PUT "$api" -f branch="$branch" -f message="chore: update Roomkey to $TAG" \
+              -f content="$(base64 -w0 "$RUNNER_TEMP/assets/roomkey.rb")" "${args[@]}" --silent
+          fi
+          test "$(gh api "$api?ref=$branch" --jq .sha)" = "$(git hash-object "$RUNNER_TEMP/assets/roomkey.rb")"
+          gh pr create --draft --head "$branch" --base main --title "Roomkey $TAG" \
+            --body "Verified all four release archives against https://github.com/rehearsal-labs/roomkey/releases/tag/$TAG. Review the formula before merging."
